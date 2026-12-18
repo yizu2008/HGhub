@@ -15,6 +15,8 @@ import json
 import os
 import socket
 import threading
+import time
+import traceback
 
 from flask import Flask, Response, jsonify, request
 from werkzeug.serving import make_server
@@ -34,6 +36,7 @@ API_PORT = int(os.environ.get("HG_PY_API_PORT", "55001"))
 
 _proxy_server = None
 _proxy_port_actual = None
+_proxy_thread_started = False
 _proxy_lock = threading.Lock()
 _api_port_actual = None
 
@@ -85,23 +88,73 @@ def proxy_base_url():
     return f"http://127.0.0.1:{port}"
 
 
-def start_proxy_server():
-    """启动 FongMi 兼容代理入口；9978 被占时改用临时端口。"""
+def _publish_proxy_server(server):
     global _proxy_server, _proxy_port_actual
     with _proxy_lock:
-        if _proxy_server is not None:
-            return _proxy_server
-        server = bind_server("127.0.0.1", (PROXY_PORT, 0), app)
+        _proxy_server = server
         _proxy_port_actual = server.server_address[1]
         runner.set_proxy_base_url(f"http://127.0.0.1:{_proxy_port_actual}")
-        thread = threading.Thread(
-            target=server.serve_forever,
-            name="hg-python-proxy",
-            daemon=True,
-        )
-        thread.start()
-        _proxy_server = server
-        return server
+
+
+def _proxy_serve_loop(first_server):
+    """代理入口自愈循环，与 API 入口（main.py）同一套路。
+
+    应用挂后台几分钟被系统冻结后，werkzeug 的 accept 循环可能抛
+    异常或直接返回；之前代理线程就此死掉、_proxy_server 还留着
+    旧对象，start_proxy_server 再调也只会返回死服务，localProxy
+    播放地址永久失效，只能重启应用。这里 serve 结束就关旧 socket、
+    按原端口重绑（9978 优先，保住已发出去的播放地址；被占才落
+    临时端口并更新 proxyBase），蜘蛛状态在 runner 里不受影响。
+    """
+    global _proxy_server
+    server = first_server
+    while True:
+        try:
+            server.serve_forever()
+            print("Python proxy serve_forever returned, rebuilding listener", flush=True)
+        except Exception as e:
+            print(f"Python proxy serve loop error (rebuilding listener): {e}", flush=True)
+            traceback.print_exc()
+        finally:
+            try:
+                server.server_close()
+            except Exception:
+                pass
+            with _proxy_lock:
+                if _proxy_server is server:
+                    _proxy_server = None
+        while True:
+            time.sleep(1.0)
+            try:
+                server = bind_server("127.0.0.1", (PROXY_PORT, 0), app)
+                break
+            except OSError as e:
+                print(f"Python proxy rebind failed, retry in 1s: {e}", flush=True)
+        _publish_proxy_server(server)
+        print(f"Python proxy listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
+
+
+def start_proxy_server():
+    """启动 FongMi 兼容代理入口；9978 被占时改用临时端口。
+
+    首绑同步完成（失败抛 OSError，main.py 据此判断端口被宿主管）；
+    之后由自愈线程接管，监听死了自动重绑。
+    """
+    global _proxy_thread_started
+    with _proxy_lock:
+        if _proxy_thread_started:
+            return _proxy_server
+        server = bind_server("127.0.0.1", (PROXY_PORT, 0), app)
+        _proxy_thread_started = True
+    _publish_proxy_server(server)
+    thread = threading.Thread(
+        target=_proxy_serve_loop,
+        args=(server,),
+        name="hg-python-proxy",
+        daemon=True,
+    )
+    thread.start()
+    return server
 
 
 @app.route("/health", methods=["GET"])

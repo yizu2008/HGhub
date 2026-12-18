@@ -52,6 +52,10 @@ impl PythonBootstrap for UnavailablePython {
 #[derive(Clone)]
 pub struct PyWorker {
     plugin_id: String,
+    /// 源码与取数桥地址留一份：边车监听自愈后蜘蛛可能已不在内存里，
+    /// 调用时要能原地重载，而不是把插件永久判死、逼用户重启应用。
+    code: String,
+    media_base: String,
     /// 边车客户端可换：边车监听在自愈重启后可能换端口，调用时连不上
     /// 就重探地址换一个（见 call_with_refresh）。
     client: Arc<Mutex<Arc<SidecarClient>>>,
@@ -97,6 +101,8 @@ impl PyWorker {
         Ok((
             Self {
                 plugin_id,
+                code,
+                media_base,
                 client: Arc::new(Mutex::new(client)),
                 bootstrap: bootstrap.clone(),
                 methods,
@@ -175,13 +181,56 @@ impl PyWorker {
         Ok(())
     }
 
-    /// 调一次边车；连不上时重新探测地址并重试一次。
+    /// 边车里已经没有这个蜘蛛（监听自愈/解释器状态重置后内存清空）：
+    /// 方法没有执行，重载后重试不会重放。
+    fn is_spider_not_loaded(e: &PluginError) -> bool {
+        e.message.contains("Spider not loaded")
+    }
+
+    /// 把蜘蛛重新装回边车（/load + init，与 spawn 同路）。
+    async fn reload_spider(&self, budget: Duration) -> Result<()> {
+        let client = self.current_client();
+        let loaded = client
+            .load(&self.plugin_id, &self.code, &self.media_base, budget)
+            .await?;
+        if loaded.methods.iter().any(|m| m == "init") {
+            client
+                .call(
+                    &self.plugin_id,
+                    "init",
+                    vec![Value::String(String::new())],
+                    budget,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn call_once(
+        &self,
+        key: &str,
+        method_name: &str,
+        args: Vec<Value>,
+        budget: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let client = self.current_client();
+        tokio::select! {
+            _ = cancel.cancelled() => Err(PluginError::cancelled()),
+            r = client.call(key, method_name, args, budget) => r,
+        }
+    }
+
+    /// 调一次边车；连不上时重新探测地址并重试，蜘蛛不在了就原地重载再重试。
     ///
     /// 边车监听在自愈重启后可能换端口（main.py 重绑时 55001 被占就落
     /// 临时端口，info 文件会更新），而 worker 手里是旧地址的客户端，
     /// 直接重试只会再撞旧端口。刷新走 bootstrap.ensure_started（重读
-    /// info 文件 + 健康检查）。请求从未到过边车（TCP 都没连上），方法
-    /// 没有进入蜘蛛，重试不会重放已执行的方法。
+    /// info 文件 + 健康检查）。应用挂后台几分钟被系统冻结后，旧连接
+    /// 池里的回环连接已死、监听也可能刚重绑，第一调连不上是常态：
+    /// 请求从未到过边车（TCP 都没连上）或蜘蛛已不在内存里，方法都
+    /// 没有进入蜘蛛，重试不会重放已执行的方法。这一层救不回来才记
+    /// fault，交给管理器下次调用重新初始化（见 manager::initialize）。
     async fn call_with_refresh(
         &self,
         key: &str,
@@ -190,26 +239,41 @@ impl PyWorker {
         budget: Duration,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let first = {
-            let client = self.current_client();
-            tokio::select! {
-                _ = cancel.cancelled() => Err(PluginError::cancelled()),
-                r = client.call(key, method_name, args.clone(), budget) => r,
-            }
-        };
+        let first = self
+            .call_once(key, method_name, args.clone(), budget, cancel)
+            .await;
         match first {
             Ok(v) => Ok(v),
             Err(e) if Self::is_sidecar_connect(&e) => {
-                if self.refresh_client(budget).await.is_ok() {
-                    let client = self.current_client();
-                    let retry = tokio::select! {
-                        _ = cancel.cancelled() => Err(PluginError::cancelled()),
-                        r = client.call(key, method_name, args, budget) => r,
-                    };
-                    retry.map_err(|e| self.note_call_error(e))
-                } else {
-                    Err(self.note_call_error(e))
+                if self.refresh_client(budget).await.is_err() {
+                    return Err(self.note_call_error(e));
                 }
+                match self
+                    .call_once(key, method_name, args.clone(), budget, cancel)
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e2)
+                        if Self::is_sidecar_connect(&e2)
+                            || Self::is_spider_not_loaded(&e2) =>
+                    {
+                        if self.reload_spider(budget).await.is_err() {
+                            return Err(self.note_call_error(e2));
+                        }
+                        self.call_once(key, method_name, args, budget, cancel)
+                            .await
+                            .map_err(|e3| self.note_call_error(e3))
+                    }
+                    Err(e2) => Err(self.note_call_error(e2)),
+                }
+            }
+            Err(e) if Self::is_spider_not_loaded(&e) => {
+                if self.reload_spider(budget).await.is_err() {
+                    return Err(self.note_call_error(e));
+                }
+                self.call_once(key, method_name, args, budget, cancel)
+                    .await
+                    .map_err(|e2| self.note_call_error(e2))
             }
             Err(e) => Err(self.note_call_error(e)),
         }

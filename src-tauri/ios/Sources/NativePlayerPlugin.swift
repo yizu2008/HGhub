@@ -14,6 +14,7 @@
 // macOS 构建时经 SwiftLinker 编成静态库链进 Rust（见
 // docs/developers/native-players.md）。
 
+import AVFoundation
 import Tauri
 import UIKit
 
@@ -233,6 +234,24 @@ class NativePlayerPlugin: Plugin {
     }
   }
 
+  /// 后台保活的音频会话：Info.plist 的 audio 后台模式只声明资格，
+  /// 真正让进程在后台继续跑的是 .playback 类别 + 激活的会话 +
+  /// 持续出声。之前原生引擎（mpv/Aether 等非 AVPlayer 路）没人
+  /// 激活会话，播着切后台几分钟进程就被挂起，回环服务与 Python
+  /// 边车监听一起死。open/play 时激活，pause/close/结束/出错时
+  /// 释放——暂停了就该让系统挂起，不假装保活。静音播放没有实际
+  /// 出声，iOS 仍可能挂起，那是平台规则，不靠改用户静音设置绕。
+  private func activateAudioSession() {
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+    try? session.setActive(true, options: [])
+  }
+
+  private func deactivateAudioSession() {
+    try? AVAudioSession.sharedInstance().setActive(
+      false, options: [.notifyOthersOnDeactivation])
+  }
+
   private func present(_ viewController: UIViewController) {
     // 诊断（v0.0.171）：present 那一刻 presenter 是不是正弹着/正收着、
     // 根视图在不在窗口里——重开被丢掉时，看这行就知道撞上了什么。
@@ -280,12 +299,14 @@ class NativePlayerPlugin: Plugin {
           data: NativePlayerEndEvent(
             engine: engineName, sessionId: sessionId, position: lastPosition))
         engine = nil
+        deactivateAudioSession()
       case .error(let message):
         try trigger(
           "native-player-error",
           data: NativePlayerErrorEvent(
             engine: engineName, sessionId: sessionId, message: message))
         engine = nil
+        deactivateAudioSession()
       case .closed:
         lastPosition = engine?.currentState.position ?? lastPosition
         try trigger(
@@ -293,6 +314,7 @@ class NativePlayerPlugin: Plugin {
           data: NativePlayerClosedEvent(
             engine: engineName, sessionId: sessionId, position: lastPosition))
         engine = nil
+        deactivateAudioSession()
       case .log(let message):
         // 只转发、不结束播放：mpv 日志不是播放失败。
         try trigger(
@@ -353,6 +375,7 @@ class NativePlayerPlugin: Plugin {
         self.lastPosition = args.position
         self.lastDuration = 0
         next.eventHandler = { [weak self] event in self?.forwardEvent(event) }
+        self.activateAudioSession()
         next.open(
           url: url, position: args.position, rate: args.rate, volume: args.volume,
           muted: args.muted, title: args.title, hardwareAcceleration: args.hardwareAcceleration ?? true,
@@ -370,6 +393,7 @@ class NativePlayerPlugin: Plugin {
             invoke.resolve(state)
           case .failure(let error):
             self.engine = nil
+            self.deactivateAudioSession()
             var message = error.localizedDescription
             if message.contains("present 被丢掉") {
               message += " [\(self.lastPresentDiag)]"
@@ -390,6 +414,7 @@ class NativePlayerPlugin: Plugin {
     DispatchQueue.main.async {
       self.engine?.close(completion: nil)
       self.engine = nil
+      self.deactivateAudioSession()
       invoke.resolve()
     }
   }
@@ -397,6 +422,7 @@ class NativePlayerPlugin: Plugin {
   @objc public func play(_ invoke: Invoke) throws {
     guard let engine = requireEngine(invoke) else { return }
     DispatchQueue.main.async {
+      self.activateAudioSession()
       engine.play()
       self.resolveState(invoke, from: engine)
     }
@@ -406,6 +432,7 @@ class NativePlayerPlugin: Plugin {
     guard let engine = requireEngine(invoke) else { return }
     DispatchQueue.main.async {
       engine.pause()
+      self.deactivateAudioSession()
       self.resolveState(invoke, from: engine)
     }
   }

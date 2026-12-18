@@ -948,3 +948,69 @@ async fn python_sidecar_restart_on_new_port_retries_call() {
     );
     server_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn python_sidecar_fault_recovers_on_next_call_without_restart() {
+    // 挂后台几分钟回前台的第一调：边车还没自愈好，重探也连不上，
+    // 这一调失败并记 fault。之前管理器对 Python fault 永远返回旧错，
+    // 源就此判死、只能重启应用；现在下一调应重新初始化（边车已
+    // 恢复到新地址 B）并成功。
+    let (base_a, _state_a, server_a) = start_mock_handle(Behavior::Normal).await;
+    let (base_b, state_b, server_b) = start_mock_handle(Behavior::Normal).await;
+    let dir = tempfile::tempdir().unwrap();
+    // 地址序列：初始化走 A；第一调失败时重探仍是已死的 A；
+    // 下一调重新初始化时边车已恢复，探到 B。
+    let bootstrap = SwitchingBootstrap {
+        bases: Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from([base_a.clone(), base_a.clone(), base_b.clone()]),
+        )),
+    };
+    let manager = Arc::new(
+        PluginManager::with_mode(dir.path().into(), Some(false))
+            .unwrap()
+            .with_python_bootstrap(Arc::new(bootstrap))
+            .with_document_reader(Arc::new(Documents(HashMap::from([(
+                "content://documents/demo-spider.py".to_string(),
+                DEMO.as_bytes().to_vec(),
+            )])))),
+    );
+    MediaSessions::start(&manager).await.unwrap();
+    import_demo(&manager).await;
+    let cats = manager
+        .call("py.demo-spider", "catalog.getCategories", json!({}), "t1".into())
+        .await
+        .unwrap();
+    assert_eq!(cats.as_array().unwrap().len(), 2);
+
+    server_a.shutdown().await;
+    let port_a: u16 = base_a.rsplit(':').next().unwrap().parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port_a)).is_err() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "mock A 未在 3 秒内停下");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // 边车未恢复：这一调失败（fault 落定）。
+    let err = manager
+        .call("py.demo-spider", "catalog.getCategories", json!({}), "t2".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "INTERNAL", "unexpected error: {}", err.message);
+
+    // 边车恢复后下一调：重新初始化到 B 并成功，不用重启应用。
+    let cats = manager
+        .call("py.demo-spider", "catalog.getCategories", json!({}), "t3".into())
+        .await
+        .unwrap();
+    assert_eq!(cats.as_array().unwrap().len(), 2);
+    assert!(
+        state_b.calls.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "恢复后的调用没落在边车 B 上"
+    );
+    let infos = manager.list().await;
+    assert_eq!(infos[0].status.as_str(), "ready");
+    server_b.shutdown().await;
+}

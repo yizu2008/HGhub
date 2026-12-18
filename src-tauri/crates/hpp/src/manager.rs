@@ -529,14 +529,20 @@ impl PluginManager {
         if !p.entry.enabled {
             return Err(PluginError::new("UNSUPPORTED", "插件已停用"));
         }
-        // 猫源连接失败的 fault 不是永久错误：源服务已死（端口失效），
-        // 下次调用应重新加载而不是永远返回旧错（见
-        // CatWorker::note_call_error 的注释）。其他运行时的 fault 仍按旧错返回。
+        // 猫源/Python 边车连接失败的 fault 不是永久错误：服务可能只是
+        // 随应用挂起暂时失联、监听自愈后换了端口，下次调用应重新加载
+        // 而不是永远返回旧错（见 CatWorker/PyWorker::note_call_error）。
+        // Python 解释器真死了时重新初始化会报明错，不会假装恢复。
+        // JS 运行时的 fault 仍按旧错返回，须显式重试。
+        // fault 恢复不释放媒体会话、不换 revision：正在播的那条会话
+        // 还要靠这次调用刷新，释放了就只剩重启应用一条路。
+        let mut fault_recovery = false;
         if !full {
             if let Some(w) = &p.worker {
                 if let Some(error) = w.fault() {
-                    if matches!(w, RuntimeWorker::Cat(_)) {
+                    if matches!(w, RuntimeWorker::Cat(_) | RuntimeWorker::Py(_)) {
                         full = true;
+                        fault_recovery = true;
                     } else {
                         p.error = Some(error.clone());
                         return Err(error);
@@ -554,7 +560,7 @@ impl PluginManager {
                 }
             }
         }
-        if full {
+        if full && !fault_recovery {
             self.sessions.release_plugin(&p.entry.meta.id);
             p.revision = uuid::Uuid::new_v4().to_string();
         }
