@@ -1132,6 +1132,21 @@ export default function Feed({media, position, active=true, preparing=false, err
       videoRef.current?.seek(target, "mobile_bar");
     }
   };
+  /* 系统中断拖动（来电、切后台、手势冲突）发的是 pointercancel：
+     只收起拖动状态，不跳转到取消那一刻的位置。 */
+  const onBarCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!barScrub.current) return;
+    barScrub.current = false;
+    e.stopPropagation();
+    setBarPct(null);
+  };
+  const seekBy5 = (delta: number) => {
+    if (duration <= 0) return;
+    const target = Math.max(0, Math.min(duration - 0.15, time + delta));
+    setErr("");
+    setTime(target);
+    videoRef.current?.seek(target, "mobile_skip");
+  };
 
   const togglePip = async () => {
     try {
@@ -1412,7 +1427,7 @@ export default function Feed({media, position, active=true, preparing=false, err
                       )}
                       <div className="absolute inset-x-0 z-30 px-4" style={{ bottom: vpLandscape ? 46 : "calc(var(--sab, 0px) + 52px)", height: 26 }}>
                         <div className="relative h-full" style={{ touchAction: "none" }}
-                          onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
+                          onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarCancel}>
                           <div className={`absolute inset-x-0 bottom-[10px] rounded-full transition-all ${barPct !== null ? "h-[5px]" : "h-[3px]"}`}
                             style={{ background: "rgba(255,255,255,.3)" }}>
                             <div className="h-full rounded-full bg-white" style={{ width: `${barProgress * 100}%` }} />
@@ -1426,9 +1441,17 @@ export default function Feed({media, position, active=true, preparing=false, err
                       </div>
                       <div className="absolute inset-x-0 z-40 flex items-center gap-3 px-4"
                         style={{ bottom: vpLandscape ? 10 : "calc(var(--sab, 0px) + 10px)" }}>
+                        <button onClick={() => seekBy5(-5)} aria-label="后退5秒"
+                          className="hg-chip shrink-0 h-9 px-2.5 rounded-full flex items-center justify-center pressable text-[11.5px] font-bold tabular-nums">
+                          -5s
+                        </button>
                         <button onClick={() => videoRef.current?.toggle()}
                           className="hg-chip shrink-0 w-9 h-9 rounded-full flex items-center justify-center pressable">
                           {paused ? <IPlayF size={18} /> : <IPauseF size={17} />}
+                        </button>
+                        <button onClick={() => seekBy5(5)} aria-label="前进5秒"
+                          className="hg-chip shrink-0 h-9 px-2.5 rounded-full flex items-center justify-center pressable text-[11.5px] font-bold tabular-nums">
+                          +5s
                         </button>
                         <span className="shrink-0 text-[11.5px] font-semibold hg-ink-2 tabular-nums">{fmtTime(time)}</span>
                         <button
